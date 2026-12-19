@@ -1,5 +1,5 @@
 // 离线缓存：首次联网打开后，断网或弱网也能秒开。数据更新时 build.py 会自动改 VERSION。
-const VERSION = '202612191314';
+const VERSION = '202612191404';
 const CACHE = 'avi-en-' + VERSION;
 const CACHE_PREFIX = 'avi-en-';
 const FILES = ['./', 'index.html', 'app.js', 'data.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];

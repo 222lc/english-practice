@@ -28,12 +28,29 @@
   const SNAP_KEY = 'aviEn.backup.prev';
   let saveWarned = false;
 
+  function sanitizeNestedMap(raw) {
+    const out = {};
+    if (!isPlainObj(raw)) return out;
+    Object.keys(raw).forEach((uk) => {
+      if (!isPlainObj(raw[uk])) return;
+      const bucket = {};
+      Object.keys(raw[uk]).forEach((k) => {
+        if (raw[uk][k]) bucket[k] = Number(raw[uk][k]) || Date.now();
+      });
+      if (Object.keys(bucket).length) out[uk] = bucket;
+    });
+    return out;
+  }
+
   function sanitizeStore(raw) {
     const base = isPlainObj(raw) ? Object.assign({}, raw) : {};
     base.stats = isPlainObj(base.stats) ? base.stats : {};
     base.prefs = isPlainObj(base.prefs) ? base.prefs : {};
     base.exams = Array.isArray(base.exams) ? base.exams : [];
     base.fav = isPlainObj(base.fav) ? base.fav : {};
+    base.unitWrong = sanitizeNestedMap(base.unitWrong);
+    base.unitFav = sanitizeNestedMap(base.unitFav);
+    base._unitBooksReady = Boolean(base._unitBooksReady);
     return base;
   }
 
@@ -104,6 +121,7 @@
 
   function replaceStoreData(nextData) {
     const clean = sanitizeStore(nextData);
+    if (!clean._unitBooksReady) migrateUnitBooks(clean);
     Object.keys(store).forEach((k) => {
       if (!(k in clean)) delete store[k];
     });
@@ -300,6 +318,223 @@
     return { done, total: keys.length };
   }
 
+  // ---------- 单元独立错题本 & 收藏本（月考/周考隔离 + 各单元互不混合） ----------
+  const normUnitKey = (k) => (k === null || k === undefined || k === '' ? '' : String(k));
+  const isWeekUnitKey = (uk) => typeof uk === 'string' && uk.startsWith('w');
+  function itemDayNum(itemId) {
+    const m = /^W\d+\.(\d+):/.exec(String(itemId || ''));
+    return m ? +m[1] : 0;
+  }
+  function unitTitleOf(uk) {
+    const s = normUnitKey(uk);
+    const u = unitOf(/^\d+$/.test(s) ? +s : s);
+    return u ? u.title : s;
+  }
+  function primaryUnitOfItem(itemId) {
+    const it = items[itemId];
+    if (!it) return '';
+    if (it.wk) return 'w' + it.wk;
+    const bm = /^B(\d+):/.exec(itemId);
+    if (bm) return bm[1];
+    if (it.kind === 'word' && it.page) return String(Math.min(6, Math.max(1, Math.ceil(it.page / 3))));
+    if (it.book === 'AI' && it.page) return String(15 + Math.min(6, Math.max(1, it.page)));
+    if ((it.book === 'AE' || it.book === 'AV' || itemId.startsWith('S:')) && it.page) {
+      return String(6 + Math.min(6, Math.max(1, it.page)));
+    }
+    return '25';
+  }
+  function syncLegacyFav(d) {
+    const flat = {};
+    Object.keys(d.unitFav || {}).forEach((uk) => {
+      const bucket = d.unitFav[uk];
+      if (!isPlainObj(bucket)) return;
+      Object.keys(bucket).forEach((id) => {
+        const ts = Number(bucket[id]) || Date.now();
+        if (!flat[id] || ts > flat[id]) flat[id] = ts;
+      });
+    });
+    d.fav = flat;
+  }
+  function migrateUnitBooks(d) {
+    d.unitWrong = sanitizeNestedMap(d.unitWrong);
+    d.unitFav = sanitizeNestedMap(d.unitFav);
+    // 将旧版 aviEn.v1 中的错题与收藏自动按所属单元归类，确保老用户零丢失
+    Object.keys(d.stats || {}).forEach((qKey) => {
+      const s = d.stats[qKey];
+      if (!s || !(s.wrong > 0 && s.streak < 2)) return;
+      const itemId = qKey.slice(6);
+      const uk = primaryUnitOfItem(itemId);
+      if (!uk) return;
+      if (!d.unitWrong[uk]) d.unitWrong[uk] = {};
+      if (!d.unitWrong[uk][qKey]) d.unitWrong[uk][qKey] = Number(s.t) || Date.now();
+    });
+    Object.keys(d.fav || {}).forEach((itemId) => {
+      if (!d.fav[itemId]) return;
+      const uk = primaryUnitOfItem(itemId);
+      if (!uk) return;
+      if (!d.unitFav[uk]) d.unitFav[uk] = {};
+      if (!d.unitFav[uk][itemId]) d.unitFav[uk][itemId] = Number(d.fav[itemId]) || Date.now();
+    });
+    syncLegacyFav(d);
+    d._unitBooksReady = true;
+    return d;
+  }
+  if (!store._unitBooksReady) {
+    migrateUnitBooks(store);
+    save();
+  }
+
+  function recordWrongInUnit(qKey, unitKey) {
+    const uk = normUnitKey(unitKey) || primaryUnitOfItem(qKey.slice(6));
+    if (!uk) return;
+    if (!store.unitWrong[uk]) store.unitWrong[uk] = {};
+    store.unitWrong[uk][qKey] = Date.now();
+  }
+  function clearMasteredFromWrong(qKey) {
+    Object.keys(store.unitWrong).forEach((uk) => {
+      if (store.unitWrong[uk] && store.unitWrong[uk][qKey]) {
+        delete store.unitWrong[uk][qKey];
+        if (!Object.keys(store.unitWrong[uk]).length) delete store.unitWrong[uk];
+      }
+    });
+  }
+  function unitWrongKeys(uk, dayFilter) {
+    const bucket = store.unitWrong[normUnitKey(uk)];
+    if (!isPlainObj(bucket)) return [];
+    const d = Number(dayFilter || 0);
+    return Object.keys(bucket)
+      .filter((k) => {
+        const id = k.slice(6);
+        if (!items[id]) return false;
+        if (d > 0 && itemDayNum(id) !== d) return false;
+        return true;
+      })
+      .sort((a, b) => (stat(b).wrong - stat(a).wrong) || (Number(bucket[b]) - Number(bucket[a])));
+  }
+  function orderedUnitKeysForMode(mode) {
+    return mode === 'week' ? rev(WEEKS).map((w) => w.k) : UNITS.map((u) => String(u.k));
+  }
+  function modeWrongEntries(mode) {
+    return orderedUnitKeysForMode(mode)
+      .map((uk) => ({ uk, title: unitTitleOf(uk), keys: unitWrongKeys(uk) }))
+      .filter((g) => g.keys.length > 0);
+  }
+  function modeWrongCount(mode) {
+    return modeWrongEntries(mode).reduce((sum, g) => sum + g.keys.length, 0);
+  }
+  function isStarredInUnit(itemId, uk) {
+    const k = normUnitKey(uk) || primaryUnitOfItem(itemId);
+    return Boolean(k && store.unitFav[k] && store.unitFav[k][itemId]);
+  }
+  function toggleFavInUnit(itemId, uk) {
+    const k = normUnitKey(uk) || primaryUnitOfItem(itemId);
+    if (!k) return false;
+    if (!store.unitFav[k]) store.unitFav[k] = {};
+    let on;
+    if (store.unitFav[k][itemId]) {
+      delete store.unitFav[k][itemId];
+      if (!Object.keys(store.unitFav[k]).length) delete store.unitFav[k];
+      on = false;
+    } else {
+      store.unitFav[k][itemId] = Date.now();
+      on = true;
+    }
+    syncLegacyFav(store);
+    save();
+    return on;
+  }
+  function unitFavIds(uk, dayFilter) {
+    const bucket = store.unitFav[normUnitKey(uk)];
+    if (!isPlainObj(bucket)) return [];
+    const d = Number(dayFilter || 0);
+    return Object.keys(bucket)
+      .filter((id) => {
+        if (!items[id]) return false;
+        if (d > 0 && itemDayNum(id) !== d) return false;
+        return true;
+      })
+      .sort((a, b) => Number(bucket[b]) - Number(bucket[a]));
+  }
+  function modeFavEntries(mode) {
+    return orderedUnitKeysForMode(mode)
+      .map((uk) => ({ uk, title: unitTitleOf(uk), ids: unitFavIds(uk) }))
+      .filter((g) => g.ids.length > 0);
+  }
+  function modeFavCount(mode) {
+    return modeFavEntries(mode).reduce((sum, g) => sum + g.ids.length, 0);
+  }
+
+  function targetUnitKeysForScope(opts) {
+    opts = opts || {};
+    if (opts.unitKey) return [normUnitKey(opts.unitKey)];
+    if (opts.mode === 'month' || opts.mode === 'week') return orderedUnitKeysForMode(opts.mode);
+    return orderedUnitKeysForMode('month').concat(orderedUnitKeysForMode('week'));
+  }
+  function cleanupUnreferencedWrongStats(removedKeys) {
+    const stillWrong = new Set();
+    Object.keys(store.unitWrong).forEach((uk) => {
+      Object.keys(store.unitWrong[uk] || {}).forEach((k) => stillWrong.add(k));
+    });
+    removedKeys.forEach((k) => {
+      if (!stillWrong.has(k) && store.stats[k] && store.stats[k].streak < 2) {
+        store.stats[k].wrong = 0;
+      }
+    });
+  }
+  function clearWrongNoSave(opts) {
+    const uks = targetUnitKeysForScope(opts);
+    const dayFilter = Number((opts && opts.day) || 0);
+    const removed = new Set();
+    uks.forEach((uk) => {
+      const bucket = store.unitWrong[uk];
+      if (!isPlainObj(bucket)) return;
+      Object.keys(bucket).forEach((qKey) => {
+        if (dayFilter > 0 && itemDayNum(qKey.slice(6)) !== dayFilter) return;
+        delete bucket[qKey];
+        removed.add(qKey);
+      });
+      if (!Object.keys(bucket).length) delete store.unitWrong[uk];
+    });
+    cleanupUnreferencedWrongStats(removed);
+    return removed.size;
+  }
+  function clearFavNoSave(opts) {
+    const uks = targetUnitKeysForScope(opts);
+    const dayFilter = Number((opts && opts.day) || 0);
+    let removed = 0;
+    uks.forEach((uk) => {
+      const bucket = store.unitFav[uk];
+      if (!isPlainObj(bucket)) return;
+      Object.keys(bucket).forEach((id) => {
+        if (dayFilter > 0 && itemDayNum(id) !== dayFilter) return;
+        delete bucket[id];
+        removed++;
+      });
+      if (!Object.keys(bucket).length) delete store.unitFav[uk];
+    });
+    syncLegacyFav(store);
+    return removed;
+  }
+  function clearWrongScope(opts, label) {
+    saveSnapshot('清空' + (label || '') + '错题本前自动快照');
+    const n = clearWrongNoSave(opts);
+    save();
+    return n;
+  }
+  function clearFavScope(opts, label) {
+    saveSnapshot('清空' + (label || '') + '收藏前自动快照');
+    const n = clearFavNoSave(opts);
+    save();
+    return n;
+  }
+  function clearBothScope(opts, label) {
+    saveSnapshot('一键清空' + (label || '') + '错题本与收藏前自动快照');
+    const w = clearWrongNoSave(opts);
+    const f = clearFavNoSave(opts);
+    save();
+    return { wrong: w, fav: f };
+  }
+
   // ---------- 干扰项 ----------
   function lev(a, b) {
     a = a.toLowerCase(); b = b.toLowerCase();
@@ -440,26 +675,38 @@
 
   function summarizeData(d) {
     const statsKeys = Object.keys(d.stats || {});
-    let masteredN = 0, wrongN = 0;
+    let masteredN = 0, wrongN = 0, favN = 0;
     statsKeys.forEach((k) => {
       const s = d.stats[k];
       if (!s) return;
       if (s.streak >= 2) masteredN++;
-      else if (s.wrong > 0) wrongN++;
+      else if (!d._unitBooksReady && s.wrong > 0) wrongN++;
     });
+    if (d._unitBooksReady && isPlainObj(d.unitWrong)) {
+      Object.keys(d.unitWrong).forEach((uk) => { wrongN += Object.keys(d.unitWrong[uk] || {}).length; });
+    }
+    if (d._unitBooksReady && isPlainObj(d.unitFav)) {
+      Object.keys(d.unitFav).forEach((uk) => { favN += Object.keys(d.unitFav[uk] || {}).length; });
+    } else {
+      favN = Object.keys(d.fav || {}).length;
+    }
     return {
       practiced: statsKeys.length,
       mastered: masteredN,
       wrong: wrongN,
-      fav: Object.keys(d.fav || {}).length,
+      fav: favN,
       exams: Array.isArray(d.exams) ? d.exams.length : 0,
     };
   }
 
   function mergeBackupData(cur, incoming) {
     const out = sanitizeStore(structuredClone(cur));
-    Object.keys(incoming.stats || {}).forEach((k) => {
-      const b = incoming.stats[k];
+    const inc = sanitizeStore(structuredClone(incoming));
+    if (!out._unitBooksReady) migrateUnitBooks(out);
+    if (!inc._unitBooksReady) migrateUnitBooks(inc);
+
+    Object.keys(inc.stats || {}).forEach((k) => {
+      const b = inc.stats[k];
       if (!isPlainObj(b)) return;
       const a = out.stats[k];
       if (!isPlainObj(a)) {
@@ -473,13 +720,30 @@
         t: Math.max(Number(a.t || 0), Number(b.t || 0)),
       };
     });
-    Object.keys(incoming.fav || {}).forEach((id) => {
-      if (!out.fav[id] || Number(incoming.fav[id]) > Number(out.fav[id])) {
-        out.fav[id] = incoming.fav[id];
-      }
+    Object.keys(inc.unitWrong || {}).forEach((uk) => {
+      Object.keys(inc.unitWrong[uk] || {}).forEach((qKey) => {
+        if (out.stats[qKey] && out.stats[qKey].streak >= 2) return;
+        if (!out.unitWrong[uk]) out.unitWrong[uk] = {};
+        const ts = Number(inc.unitWrong[uk][qKey]) || Date.now();
+        if (!out.unitWrong[uk][qKey] || ts > out.unitWrong[uk][qKey]) out.unitWrong[uk][qKey] = ts;
+      });
     });
+    Object.keys(out.unitWrong).forEach((uk) => {
+      Object.keys(out.unitWrong[uk] || {}).forEach((qKey) => {
+        if (out.stats[qKey] && out.stats[qKey].streak >= 2) delete out.unitWrong[uk][qKey];
+      });
+      if (!Object.keys(out.unitWrong[uk] || {}).length) delete out.unitWrong[uk];
+    });
+    Object.keys(inc.unitFav || {}).forEach((uk) => {
+      Object.keys(inc.unitFav[uk] || {}).forEach((id) => {
+        if (!out.unitFav[uk]) out.unitFav[uk] = {};
+        const ts = Number(inc.unitFav[uk][id]) || Date.now();
+        if (!out.unitFav[uk][id] || ts > out.unitFav[uk][id]) out.unitFav[uk][id] = ts;
+      });
+    });
+    syncLegacyFav(out);
     const seenExams = new Set(out.exams.map((e) => [e.t, e.k, e.day || 0, e.n, e.right].join('|')));
-    (incoming.exams || []).forEach((e) => {
+    (inc.exams || []).forEach((e) => {
       if (!isPlainObj(e)) return;
       const sig = [e.t, e.k, e.day || 0, e.n, e.right].join('|');
       if (!seenExams.has(sig)) {
@@ -489,7 +753,8 @@
     });
     out.exams.sort((a, b) => Number(a.t || 0) - Number(b.t || 0));
     if (out.exams.length > 200) out.exams.splice(0, out.exams.length - 200);
-    out.prefs = Object.assign({}, incoming.prefs || {}, out.prefs || {});
+    out.prefs = Object.assign({}, inc.prefs || {}, out.prefs || {});
+    out._unitBooksReady = true;
     return out;
   }
 
@@ -600,6 +865,15 @@
       '<button type="button" class="btn" id="bk-dl">导出 .json 文件</button>' +
       '<button type="button" class="btn" id="bk-up">导入 .json 文件</button>' +
       '</div><input type="file" id="bk-file" accept=".json,application/json" hidden></div>';
+
+    const mWrong = modeWrongCount('month'), mFav = modeFavCount('month');
+    const wWrong = modeWrongCount('week'), wFav = modeFavCount('week');
+    html += '<div class="dlg-sec"><h2>一键清空错题本与收藏（清空前自动留回退快照）</h2>' +
+      '<p class="dlg-desc">月考端与周考端完全独立，清理哪一端都不会影响另一端和已掌握进度。</p>' +
+      '<div class="row-btns">' +
+      '<button type="button" class="btn sm danger" id="bk-clr-month"' + (mWrong + mFav ? '' : ' disabled') + '>清空月考错题和收藏 (' + (mWrong + mFav) + ')</button>' +
+      '<button type="button" class="btn sm danger" id="bk-clr-week"' + (wWrong + wFav ? '' : ' disabled') + '>清空周考错题和收藏 (' + (wWrong + wFav) + ')</button>' +
+      '</div></div>';
 
     if (snap) {
       const sSum = summarizeData(snap.data);
@@ -714,6 +988,24 @@
         home();
       };
     }
+
+    const bindQuickClear = (id, mode, label) => {
+      const btn = document.getElementById(id);
+      if (!btn) return;
+      btn.onclick = () => {
+        if (!btn.dataset.armed) {
+          btn.dataset.armed = '1';
+          btn.textContent = '再点一次确认清空' + label;
+          return;
+        }
+        const res = clearBothScope({ mode }, label);
+        closeModal();
+        showToast('已清空' + label + '错题 ' + res.wrong + ' 题、收藏 ' + res.fav + ' 条（可撤销）', 3600);
+        home();
+      };
+    };
+    bindQuickClear('bk-clr-month', 'month', '月考');
+    bindQuickClear('bk-clr-week', 'week', '周考');
   }
 
   // ---------- 双端「添加到主屏幕」引导内容 ----------
@@ -819,7 +1111,10 @@
     $app.innerHTML = html;
     window.scrollTo(0, 0);
   }
-  const star = (id) => '<button type="button" class="star" data-fav="' + esc(id) + '" aria-label="收藏">' + (store.fav[id] ? '★' : '☆') + '</button>';
+  const star = (id, uk) => {
+    const u = normUnitKey(uk) || primaryUnitOfItem(id);
+    return '<button type="button" class="star" data-fav="' + esc(id) + '" data-fav-unit="' + esc(u) + '" aria-label="收藏">' + (isStarredInUnit(id, u) ? '★' : '☆') + '</button>';
+  };
   const fmt = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
   const day = (t) => { const d = new Date(t); return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
 
@@ -835,8 +1130,12 @@
 
   function home() {
     clearExamTimer();
-    const wrongN = Object.keys(store.stats).filter(isWrong).length;
-    const favN = Object.keys(store.fav).filter((id) => items[id]).length;
+    const tab = store.prefs.tab === 'week' ? 'week' : 'month';
+    const isWeekTab = tab === 'week';
+    const tabLabel = isWeekTab ? '周考' : '月考';
+    const wrongN = modeWrongCount(tab);
+    const favN = modeFavCount(tab);
+    const examN = store.exams.filter((e) => (isWeekTab ? typeof e.k === 'string' : typeof e.k === 'number')).length;
     const standalone = isStandalone();
     let html = '<header class="top"><h1>BL 英语练习</h1><p class="sub">按考试场次练习 · 进度保存在本机 · 支持离线使用</p></header>';
 
@@ -846,10 +1145,22 @@
         '<button type="button" class="banner-x" id="rem-snooze">7天后再说</button></div></div>';
     }
 
-    html += '<div class="actions"><button type="button" class="btn ghost" data-go="wrong"' + (wrongN ? '' : ' disabled') + '>错题本 <b>' + wrongN + '</b></button>' +
-      '<button type="button" class="btn ghost" data-go="mix">多单元混合复习</button>' +
-      '<button type="button" class="btn ghost" data-go="fav"' + (favN ? '' : ' disabled') + '>收藏 <b>' + favN + '</b></button>' +
-      '<button type="button" class="btn ghost" data-go="exams"' + (store.exams.length ? '' : ' disabled') + '>考试记录 <b>' + store.exams.length + '</b></button></div>';
+    html += '<div class="tabs" role="tablist">' + [['month', '月考'], ['week', '周考']].map(([v, l]) =>
+      '<button type="button" role="tab" aria-selected="' + (tab === v) + '" class="tab' + (tab === v ? ' on' : '') + '" data-tab="' + v + '">' + l + '</button>'
+    ).join('') + '</div>';
+
+    if (isWeekTab) {
+      html += '<div class="actions three">' +
+        '<button type="button" class="btn ghost" data-go="wrong-week"' + (wrongN ? '' : ' disabled') + '>周考错题 <b>' + wrongN + '</b></button>' +
+        '<button type="button" class="btn ghost" data-go="fav-week"' + (favN ? '' : ' disabled') + '>周考收藏 <b>' + favN + '</b></button>' +
+        '<button type="button" class="btn ghost" data-go="exams-week"' + (examN ? '' : ' disabled') + '>周考记录 <b>' + examN + '</b></button></div>';
+    } else {
+      html += '<div class="actions">' +
+        '<button type="button" class="btn ghost" data-go="wrong-month"' + (wrongN ? '' : ' disabled') + '>月考错题本 <b>' + wrongN + '</b></button>' +
+        '<button type="button" class="btn ghost" data-go="mix">多单元混合复习</button>' +
+        '<button type="button" class="btn ghost" data-go="fav-month"' + (favN ? '' : ' disabled') + '>月考收藏 <b>' + favN + '</b></button>' +
+        '<button type="button" class="btn ghost" data-go="exams-month"' + (examN ? '' : ' disabled') + '>月考记录 <b>' + examN + '</b></button></div>';
+    }
 
     html += '<div class="utils"><button type="button" class="util-btn" data-go="backup">💾 进度备份 / 恢复</button>' +
       (standalone ? '' : '<button type="button" class="util-btn" data-go="install">📲 添加到主屏幕</button>') + '</div>';
@@ -864,21 +1175,19 @@
         '<div class="install-body" id="home-inst-body"' + (installExpanded ? '' : ' hidden') + '>' + installStepsHtml(installTab) + '</div></section>';
     }
 
-    const tab = store.prefs.tab === 'week' ? 'week' : 'month';
-    html += '<div class="tabs" role="tablist">' + [['month', '月考'], ['week', '周考']].map(([v, l]) =>
-      '<button type="button" role="tab" aria-selected="' + (tab === v) + '" class="tab' + (tab === v ? ' on' : '') + '" data-tab="' + v + '">' + l + '</button>'
-    ).join('') + '</div>';
     const card = (u, desc) => {
       const pr = unitProgress(u); const miss = unitMissing(u); const ex = examStats(u.k);
       const pct = pr.total ? Math.round((pr.done / pr.total) * 100) : 0;
+      const uw = unitWrongKeys(u.k).length, uf = unitFavIds(u.k).length;
       return '<button type="button" class="unit" data-unit="' + esc(u.k) + '"><div class="u-head"><span class="u-title">' + esc(u.title) + '</span><span class="u-pct">' + (pr.total ? pct + '%' : '') + '</span></div>' +
         '<div class="u-desc">' + esc(desc) + '</div>' +
         (ex.n ? '<div class="u-exam">模拟考 最高 ' + ex.best + ' 分 · 共 ' + ex.n + ' 次</div>' : '') +
+        (uw || uf ? '<div class="u-tags">' + (uw ? '<span class="u-tag bad">错题 ' + uw + '</span>' : '') + (uf ? '<span class="u-tag fav">收藏 ' + uf + '</span>' : '') + '</div>' : '') +
         (pr.total ? '<div class="bar"><i style="width:' + pct + '%"></i></div>' : '') +
         (miss.length ? '<div class="u-miss">尚未录入：' + esc(miss.join('、')) + '</div>' : '') + '</button>';
     };
-    if (tab === 'week') {
-      html += '<p class="sub pad tab-sub">每天一张卷子，考试从本周卷子里出 ' + WEEK_EXAM_N + ' 题</p>';
+    if (isWeekTab) {
+      html += '<p class="sub pad tab-sub">每天一张卷子，考试从本周卷子里出 ' + WEEK_EXAM_N + ' 题（周考错题与收藏与月考完全独立）</p>';
       rev(WEEKS).forEach((w) => {
         const have = w.papers.filter((p) => !paperEmpty(p)).length;
         html += card(w, w.papers.length + ' 张卷子 · 已录入 ' + have + ' 张');
@@ -894,8 +1203,24 @@
     html += '<footer class="foot"><span>题库版本 ' + esc(D.version) + '</span>' +
       '<button type="button" class="link" data-go="backup">备份与恢复</button>' +
       '<button type="button" class="link" data-go="install">桌面安装说明</button>' +
+      (wrongN + favN ? '<button type="button" class="link" id="clr-tab-both">清空' + tabLabel + '错题和收藏</button>' : '') +
       '<button type="button" class="link" data-go="reset">清空做题记录</button></footer>';
     render(html, 'home');
+
+    const clrTab = document.getElementById('clr-tab-both');
+    if (clrTab) {
+      clrTab.onclick = () => {
+        if (!clrTab.dataset.armed) {
+          clrTab.dataset.armed = '1';
+          clrTab.textContent = '再点一次清空全部' + tabLabel + '错题和收藏（可撤销）';
+          clrTab.classList.add('danger');
+          return;
+        }
+        const res = clearBothScope({ mode: tab }, tabLabel);
+        showToast('已清空' + tabLabel + '错题 ' + res.wrong + ' 题、收藏 ' + res.fav + ' 条（可在备份页撤销）', 3600);
+        home();
+      };
+    }
 
     const remGo = document.getElementById('rem-go');
     if (remGo) remGo.onclick = () => openBackupDialog();
@@ -924,10 +1249,18 @@
 
   function unitSheet(k) {
     const u = UNITS[k - 1]; if (!u) return home();
+    const uk = normUnitKey(k);
+    const uw = unitWrongKeys(uk).length, uf = unitFavIds(uk).length;
     const pref = Object.assign({ types: unitTypes(u), mixVocab: u.phase >= 2 && u.phase < 4, books: u.books || [], count: 20, weak: false }, store.prefs['u' + k] || {});
     const miss = unitMissing(u);
     let html = '<header class="bar-top"><button type="button" class="back" data-go="home">‹ 返回</button><h1>' + esc(u.title) + '</h1></header>';
     html += '<p class="sub pad">' + esc(u.desc) + '</p>';
+    html += '<div class="unit-tools">' +
+      '<button type="button" class="btn ghost" id="u-wrong"' + (uw ? '' : ' disabled') + '>本单元错题本 <b>' + uw + '</b></button>' +
+      '<button type="button" class="btn ghost" id="u-fav"' + (uf ? '' : ' disabled') + '>本单元收藏 <b>' + uf + '</b></button></div>';
+    if (uw + uf > 0) {
+      html += '<button type="button" class="btn sm wide danger" id="u-clr-both">🗑️ 一键清空本单元错题和收藏</button>';
+    }
     if (miss.length) html += '<p class="note pad">尚未录入：' + esc(miss.join('、')) + '。录入后会自动出现在练习里。</p>';
     html += '<form id="opt" class="card">';
     html += '<div class="field"><div class="label">题型</div><div class="chips">' + unitTypes(u).map((t) => chip('type', t, TYPES[t].label, pref.types.includes(t))).join('') + '</div></div>';
@@ -944,6 +1277,21 @@
       '<label class="switch"><input type="checkbox" id="exweak"><span>薄弱词优先（多抽常错的题）</span></label>' +
       '<button type="button" class="btn primary" id="exam">开始模拟考试</button></div>';
     render(html, 'unit');
+    document.getElementById('u-wrong').onclick = () => wrongBook({ unitKey: uk, back: () => unitSheet(k) });
+    document.getElementById('u-fav').onclick = () => favBook({ unitKey: uk, back: () => unitSheet(k) });
+    const clrBoth = document.getElementById('u-clr-both');
+    if (clrBoth) {
+      clrBoth.onclick = () => {
+        if (!clrBoth.dataset.armed) {
+          clrBoth.dataset.armed = '1';
+          clrBoth.textContent = '再点一次确认清空「' + u.title + '」的错题和收藏（可撤销）';
+          return;
+        }
+        const res = clearBothScope({ unitKey: uk }, u.title);
+        showToast('已清空「' + u.title + '」错题 ' + res.wrong + ' 题、收藏 ' + res.fav + ' 条（可在备份页撤销）', 3600);
+        unitSheet(k);
+      };
+    }
     document.getElementById('exam').onclick = (e) => {
       if (startExam(k, +document.querySelector('input[name="exn"]:checked').value, document.getElementById('exweak').checked) === false) {
         e.currentTarget.textContent = '这个单元还没有录入题目';
@@ -973,22 +1321,32 @@
         session = buildSession(core, n1, o.weak).concat(buildSession(extra, o.count ? o.count - n1 : 0, o.weak));
         session = o.weak ? byWeak(session) : shuffle(session);
       } else session = buildSession(keys, o.count, o.weak);
-      startQuiz(session, u.title, () => unitSheet(k));
+      startQuiz(session, u.title, () => unitSheet(k), { unitKey: uk });
     });
   }
   const openUnit = (k) => (typeof k === 'number' ? unitSheet(k) : weekSheet(k));
 
   function weekSheet(k) {
     const u = unitOf(k); if (!u) return home();
+    const uk = normUnitKey(k);
+    const uw = unitWrongKeys(uk).length, uf = unitFavIds(uk).length;
     const types = unitTypes(u);
     const ready = u.papers.filter((p) => !paperEmpty(p));
     const dayKeys = (p) => keysFor(unitContent(u, { papers: [p.n] }), types);
     let html = '<header class="bar-top"><button type="button" class="back" data-go="home">‹ 返回</button><h1>' + esc(u.title) + '</h1></header>';
+    html += '<div class="unit-tools">' +
+      '<button type="button" class="btn ghost" id="u-wrong"' + (uw ? '' : ' disabled') + '>本次周考错题 <b>' + uw + '</b></button>' +
+      '<button type="button" class="btn ghost" id="u-fav"' + (uf ? '' : ' disabled') + '>本次周考收藏 <b>' + uf + '</b></button></div>';
+    if (uw + uf > 0) {
+      html += '<button type="button" class="btn sm wide danger" id="u-clr-both">🗑️ 一键清空本次周考错题和收藏</button>';
+    }
     html += '<h2 class="phase">按天考试 · 选完马上看对错和中文</h2>';
     u.papers.forEach((p) => {
       const n = dayKeys(p).length, st = dayStats(k, p.n);
+      const dw = unitWrongKeys(uk, p.n).length, df = unitFavIds(uk, p.n).length;
       html += '<button type="button" class="unit" data-day="' + p.n + '"' + (n ? '' : ' disabled') + '><div class="u-head"><span class="u-title">' + esc(p.title) + '</span><span class="rec-score">' + (st.n ? '最高 ' + st.best + ' 分' : '') + '</span></div>' +
-        '<div class="u-desc">' + (n ? n + ' 题' + (st.n ? ' · 考了 ' + st.n + ' 次' : '') : '尚未录入') + '</div></button>';
+        '<div class="u-desc">' + (n ? n + ' 题' + (st.n ? ' · 考了 ' + st.n + ' 次' : '') : '尚未录入') + '</div>' +
+        (dw || df ? '<div class="u-tags">' + (dw ? '<span class="u-tag bad">错题 ' + dw + '</span>' : '') + (df ? '<span class="u-tag fav">收藏 ' + df + '</span>' : '') + '</div>' : '') + '</button>';
     });
     const total = keysFor(unitContent(u), types).length, ex = examStats(k);
     html += '<h2 class="phase">模拟考试 · 交卷后才出分数</h2><div class="card">';
@@ -1002,11 +1360,26 @@
     }
     if (ready.length) html += '<button type="button" class="btn ghost wide" data-browse="' + esc(k) + '">浏览全部卷子内容</button>';
     render(html, 'week');
+    document.getElementById('u-wrong').onclick = () => wrongBook({ unitKey: uk, back: () => weekSheet(k) });
+    document.getElementById('u-fav').onclick = () => favBook({ unitKey: uk, back: () => weekSheet(k) });
+    const clrBoth = document.getElementById('u-clr-both');
+    if (clrBoth) {
+      clrBoth.onclick = () => {
+        if (!clrBoth.dataset.armed) {
+          clrBoth.dataset.armed = '1';
+          clrBoth.textContent = '再点一次确认清空「' + u.title + '」的错题和收藏（可撤销）';
+          return;
+        }
+        const res = clearBothScope({ unitKey: uk }, u.title);
+        showToast('已清空「' + u.title + '」错题 ' + res.wrong + ' 题、收藏 ' + res.fav + ' 条（可在备份页撤销）', 3600);
+        weekSheet(k);
+      };
+    }
     const b = document.getElementById('exam');
     if (b) b.onclick = () => startExam(k, WEEK_EXAM_N, document.getElementById('exweak').checked);
     document.querySelectorAll('[data-day]').forEach((el) => (el.onclick = () => {
       const p = u.papers.find((x) => x.n === +el.dataset.day);
-      startQuiz(dayKeys(p), u.title + ' ' + p.title, () => weekSheet(k), { record: { k, day: p.n, title: u.title + ' ' + p.title } });
+      startQuiz(dayKeys(p), u.title + ' ' + p.title, () => weekSheet(k), { unitKey: uk, record: { k, day: p.n, title: u.title + ' ' + p.title } });
     }));
   }
 
@@ -1035,22 +1408,100 @@
     });
   }
 
-  function wrongBook() {
-    const keys = Object.keys(store.stats).filter(isWrong).filter((k) => items[k.slice(6)]);
-    if (!keys.length) return home();
-    let html = '<header class="bar-top"><button type="button" class="back" data-go="home">‹ 返回</button><h1>错题本</h1></header>';
-    html += '<p class="sub pad">共 ' + keys.length + ' 题。连续答对 2 次自动移出。</p><button type="button" class="btn primary wide" id="go">练习全部错题</button><div class="list">';
-    keys.sort((a, b) => stat(b).wrong - stat(a).wrong).forEach((k) => {
-      const it = items[k.slice(6)];
-      const tMeta = TYPES[k.slice(0, 5)];
-      html += '<div class="row"><div class="row-head"><div class="row-en">' + esc(it.en) + '</div>' + star(it.id) + '</div><div class="row-zh">' + esc(it.zh) + '</div><div class="row-meta">' + esc(tMeta ? tMeta.label : '') + ' · 错 ' + stat(k).wrong + ' 次 · ' + esc(it.src) + '</div></div>';
+  function wrongBook(opts) {
+    opts = opts || {};
+    const singleUk = normUnitKey(opts.unitKey);
+    const mode = opts.mode || (singleUk ? (isWeekUnitKey(singleUk) ? 'week' : 'month') : (store.prefs.tab === 'week' ? 'week' : 'month'));
+    const modeLabel = mode === 'week' ? '周考' : '月考';
+    const backFn = typeof opts.back === 'function' ? opts.back : home;
+    const filterUnit = singleUk ? '' : normUnitKey(opts.filterUnit);
+    const dayFilter = singleUk && isWeekUnitKey(singleUk) ? Number(opts.day || 0) : 0;
+
+    let groups = [];
+    let filterHtml = '';
+    let title = '';
+    let scopeLabel = '';
+    let clearOpts = {};
+
+    if (singleUk) {
+      const u = unitOf(/^\d+$/.test(singleUk) ? +singleUk : singleUk);
+      const allUnitKeys = unitWrongKeys(singleUk);
+      if (!allUnitKeys.length) return backFn();
+      const keys = dayFilter ? unitWrongKeys(singleUk, dayFilter) : allUnitKeys;
+      if (!keys.length) return wrongBook({ unitKey: singleUk, day: 0, back: backFn });
+      title = unitTitleOf(singleUk) + ' · 错题本';
+      scopeLabel = unitTitleOf(singleUk) + (dayFilter ? '第' + dayFilter + '天' : '');
+      clearOpts = { unitKey: singleUk, day: dayFilter };
+      groups = [{ uk: singleUk, title: '', keys }];
+      if (u && u.weekly) {
+        const days = [...new Set(allUnitKeys.map((k) => itemDayNum(k.slice(6))).filter(Boolean))].sort((a, b) => a - b);
+        if (days.length > 1) {
+          filterHtml = '<div class="filter-row">' +
+            '<button type="button" class="fchip' + (!dayFilter ? ' on' : '') + '" data-wfday="0">全部 (' + allUnitKeys.length + ')</button>' +
+            days.map((d) => '<button type="button" class="fchip' + (dayFilter === d ? ' on' : '') + '" data-wfday="' + d + '">第' + d + '天 (' + unitWrongKeys(singleUk, d).length + ')</button>').join('') +
+            '</div>';
+        }
+      }
+    } else {
+      const allGroups = modeWrongEntries(mode);
+      if (!allGroups.length) return backFn();
+      const activeUk = filterUnit && allGroups.some((g) => g.uk === filterUnit) ? filterUnit : '';
+      groups = activeUk ? allGroups.filter((g) => g.uk === activeUk) : allGroups;
+      title = modeLabel + '错题本';
+      scopeLabel = activeUk ? unitTitleOf(activeUk) : '全部' + modeLabel;
+      clearOpts = activeUk ? { unitKey: activeUk } : { mode };
+      if (allGroups.length > 1) {
+        const totalAll = allGroups.reduce((s, g) => s + g.keys.length, 0);
+        filterHtml = '<div class="filter-row">' +
+          '<button type="button" class="fchip' + (!activeUk ? ' on' : '') + '" data-wfu="">全部' + modeLabel + ' (' + totalAll + ')</button>' +
+          allGroups.map((g) => '<button type="button" class="fchip' + (activeUk === g.uk ? ' on' : '') + '" data-wfu="' + esc(g.uk) + '">' + esc(g.title) + ' (' + g.keys.length + ')</button>').join('') +
+          '</div>';
+      }
+    }
+
+    const flatKeys = [];
+    const unitKeyMap = {};
+    groups.forEach((g) => g.keys.forEach((k) => { flatKeys.push(k); unitKeyMap[k] = g.uk; }));
+    const totalCount = flatKeys.length;
+    const reopen = () => wrongBook({ unitKey: singleUk, mode, filterUnit, day: dayFilter, back: backFn });
+
+    let html = '<header class="bar-top"><button type="button" class="back" id="wb-back">‹ 返回</button><h1>' + esc(title) + '</h1></header>';
+    html += '<p class="sub pad">共 ' + totalCount + ' 题（各单元独立，不与' + (mode === 'week' ? '月考' : '周考') + '混合）。连续答对 2 次自动移出。</p>';
+    html += filterHtml;
+    html += '<div class="book-ops"><button type="button" class="btn primary" id="go">练习当前 ' + totalCount + ' 道错题</button>' +
+      '<button type="button" class="btn sm danger" id="wb-clr">🗑️ 一键清空' + esc(scopeLabel) + '错题本</button></div><div class="list">';
+
+    groups.forEach((g) => {
+      if (g.title && groups.length > 1) html += '<h2 class="phase">' + esc(g.title) + '（' + g.keys.length + ' 题）</h2>';
+      g.keys.forEach((k) => {
+        const it = items[k.slice(6)];
+        const tMeta = TYPES[k.slice(0, 5)];
+        html += '<div class="row"><div class="row-head"><div class="row-en">' + esc(it.en) + '</div>' + star(it.id, g.uk) + '</div><div class="row-zh">' + esc(it.zh) + '</div><div class="row-meta">' + esc(tMeta ? tMeta.label : '') + ' · 错 ' + stat(k).wrong + ' 次 · ' + esc(it.src) + '</div></div>';
+      });
     });
     render(html + '</div>', 'wrong');
-    document.getElementById('go').onclick = () => startQuiz(buildSession(keys, 0), '错题本', wrongBook);
+    document.getElementById('wb-back').onclick = backFn;
+    document.getElementById('go').onclick = () => startQuiz(buildSession(flatKeys, 0), title, reopen, { unitKey: singleUk || filterUnit, unitKeyMap });
+    const clrBtn = document.getElementById('wb-clr');
+    clrBtn.onclick = () => {
+      if (!clrBtn.dataset.armed) {
+        clrBtn.dataset.armed = '1';
+        clrBtn.textContent = '再点一次确认清空「' + scopeLabel + '」错题（可在备份页撤销）';
+        return;
+      }
+      const n = clearWrongScope(clearOpts, scopeLabel);
+      showToast('已清空「' + scopeLabel + '」错题 ' + n + ' 题（可在「进度备份」撤销）', 3600);
+      if (singleUk && dayFilter && unitWrongKeys(singleUk).length) wrongBook({ unitKey: singleUk, day: 0, back: backFn });
+      else if (!singleUk && filterUnit && modeWrongCount(mode)) wrongBook({ mode, back: backFn });
+      else backFn();
+    };
+    document.querySelectorAll('[data-wfday]').forEach((b) => (b.onclick = () => wrongBook({ unitKey: singleUk, day: +b.dataset.wfday, back: backFn })));
+    document.querySelectorAll('[data-wfu]').forEach((b) => (b.onclick = () => wrongBook({ mode, filterUnit: b.dataset.wfu, back: backFn })));
   }
 
   function browse(k) {
     const u = unitOf(k); if (!u) return home();
+    const uk = normUnitKey(k);
     const c = unitContent(u, { books: u.books, mixVocab: false });
     let html = '<header class="bar-top"><button type="button" class="back" data-unit="' + esc(k) + '">‹ 返回</button><h1>' + esc(u.title) + ' 内容</h1></header><div class="list">';
     const sec = (title, ids) => {
@@ -1061,7 +1512,7 @@
         const sp = canSpeak && it.kind !== 'mcq';
         html += '<div class="row"><div class="row-head"><div class="row-en">' +
           (sp ? '<button type="button" class="say" aria-label="朗读" data-say="' + esc(it.en) + '">🔊</button>' : '') +
-          esc(it.en) + '</div>' + star(id) + '</div>' +
+          esc(it.en) + '</div>' + star(id, uk) + '</div>' +
           (it.kind === 'mcq' ? (it.qzh ? '<div class="row-zh">' + esc(it.qzh) + '</div>' : '') + '<div class="row-meta">' + it.options.map((o, j) => 'ABCD'[j] + '. ' + esc(o)).join('<br>') + '</div>' : '') +
           '<div class="row-zh">' + esc(it.zh) + '</div>' +
           (it.explain ? '<div class="row-meta">' + esc(it.explain) + '</div>' : '') +
@@ -1074,20 +1525,102 @@
     render(html + '</div>', 'browse');
   }
 
-  function favBook() {
-    const ids = Object.keys(store.fav).filter((id) => items[id]).sort((a, b) => store.fav[b] - store.fav[a]);
-    if (!ids.length) return home();
-    let html = '<header class="bar-top"><button type="button" class="back" data-go="home">‹ 返回</button><h1>收藏</h1></header>';
-    html += '<p class="sub pad">共 ' + ids.length + ' 条。点 ★ 取消收藏。</p><button type="button" class="btn primary wide" id="go">练习全部收藏</button><div class="list">';
-    ids.forEach((id) => {
-      const it = items[id];
-      html += '<div class="row"><div class="row-head"><div class="row-en">' + esc(it.en) + '</div>' + star(id) + '</div><div class="row-zh">' + esc(it.zh) + '</div><div class="row-meta">' + esc(it.src) + '</div></div>';
+  function favBook(opts) {
+    opts = opts || {};
+    const singleUk = normUnitKey(opts.unitKey);
+    const mode = opts.mode || (singleUk ? (isWeekUnitKey(singleUk) ? 'week' : 'month') : (store.prefs.tab === 'week' ? 'week' : 'month'));
+    const modeLabel = mode === 'week' ? '周考' : '月考';
+    const backFn = typeof opts.back === 'function' ? opts.back : home;
+    const filterUnit = singleUk ? '' : normUnitKey(opts.filterUnit);
+    const dayFilter = singleUk && isWeekUnitKey(singleUk) ? Number(opts.day || 0) : 0;
+
+    let groups = [];
+    let filterHtml = '';
+    let title = '';
+    let scopeLabel = '';
+    let clearOpts = {};
+
+    if (singleUk) {
+      const u = unitOf(/^\d+$/.test(singleUk) ? +singleUk : singleUk);
+      const allUnitIds = unitFavIds(singleUk);
+      if (!allUnitIds.length) return backFn();
+      const ids = dayFilter ? unitFavIds(singleUk, dayFilter) : allUnitIds;
+      if (!ids.length) return favBook({ unitKey: singleUk, day: 0, back: backFn });
+      title = unitTitleOf(singleUk) + ' · 收藏';
+      scopeLabel = unitTitleOf(singleUk) + (dayFilter ? '第' + dayFilter + '天' : '');
+      clearOpts = { unitKey: singleUk, day: dayFilter };
+      groups = [{ uk: singleUk, title: '', ids }];
+      if (u && u.weekly) {
+        const days = [...new Set(allUnitIds.map((id) => itemDayNum(id)).filter(Boolean))].sort((a, b) => a - b);
+        if (days.length > 1) {
+          filterHtml = '<div class="filter-row">' +
+            '<button type="button" class="fchip' + (!dayFilter ? ' on' : '') + '" data-ffday="0">全部 (' + allUnitIds.length + ')</button>' +
+            days.map((d) => '<button type="button" class="fchip' + (dayFilter === d ? ' on' : '') + '" data-ffday="' + d + '">第' + d + '天 (' + unitFavIds(singleUk, d).length + ')</button>').join('') +
+            '</div>';
+        }
+      }
+    } else {
+      const allGroups = modeFavEntries(mode);
+      if (!allGroups.length) return backFn();
+      const activeUk = filterUnit && allGroups.some((g) => g.uk === filterUnit) ? filterUnit : '';
+      groups = activeUk ? allGroups.filter((g) => g.uk === activeUk) : allGroups;
+      title = modeLabel + '收藏';
+      scopeLabel = activeUk ? unitTitleOf(activeUk) : '全部' + modeLabel;
+      clearOpts = activeUk ? { unitKey: activeUk } : { mode };
+      if (allGroups.length > 1) {
+        const totalAll = allGroups.reduce((s, g) => s + g.ids.length, 0);
+        filterHtml = '<div class="filter-row">' +
+          '<button type="button" class="fchip' + (!activeUk ? ' on' : '') + '" data-ffu="">全部' + modeLabel + ' (' + totalAll + ')</button>' +
+          allGroups.map((g) => '<button type="button" class="fchip' + (activeUk === g.uk ? ' on' : '') + '" data-ffu="' + esc(g.uk) + '">' + esc(g.title) + ' (' + g.ids.length + ')</button>').join('') +
+          '</div>';
+      }
+    }
+
+    const totalCount = groups.reduce((s, g) => s + g.ids.length, 0);
+    const reopen = () => favBook({ unitKey: singleUk, mode, filterUnit, day: dayFilter, back: backFn });
+
+    let html = '<header class="bar-top"><button type="button" class="back" id="fb-back">‹ 返回</button><h1>' + esc(title) + '</h1></header>';
+    html += '<p class="sub pad">共 ' + totalCount + ' 条（各单元独立，不与' + (mode === 'week' ? '月考' : '周考') + '混合）。点 ★ 取消本单元收藏。</p>';
+    html += filterHtml;
+    html += '<div class="book-ops"><button type="button" class="btn primary" id="go">练习当前 ' + totalCount + ' 条收藏</button>' +
+      '<button type="button" class="btn sm danger" id="fb-clr">🗑️ 一键清空' + esc(scopeLabel) + '收藏</button></div><div class="list">';
+
+    groups.forEach((g) => {
+      if (g.title && groups.length > 1) html += '<h2 class="phase">' + esc(g.title) + '（' + g.ids.length + ' 条）</h2>';
+      g.ids.forEach((id) => {
+        const it = items[id];
+        html += '<div class="row"><div class="row-head"><div class="row-en">' + esc(it.en) + '</div>' + star(id, g.uk) + '</div><div class="row-zh">' + esc(it.zh) + '</div><div class="row-meta">' + esc(it.src) + '</div></div>';
+      });
     });
     render(html + '</div>', 'fav');
+    document.getElementById('fb-back').onclick = backFn;
     document.getElementById('go').onclick = () => {
-      const keys = ids.filter((id) => store.fav[id]).flatMap((id) => (items[id].kind === 'word' ? ['w_e2c|' + id, 'w_c2e|' + id] : items[id].kind === 'mcq' ? ['q_mcq|' + id] : ['s_e2c|' + id]));
-      if (keys.length) startQuiz(buildSession(keys, 0), '收藏', favBook);
+      const keys = [];
+      const unitKeyMap = {};
+      groups.forEach((g) => {
+        g.ids.filter((id) => isStarredInUnit(id, g.uk)).forEach((id) => {
+          const it = items[id];
+          const ks = it.kind === 'word' ? ['w_e2c|' + id, 'w_c2e|' + id] : it.kind === 'mcq' ? ['q_mcq|' + id] : ['s_e2c|' + id];
+          ks.forEach((k) => { keys.push(k); unitKeyMap[k] = g.uk; });
+        });
+      });
+      if (keys.length) startQuiz(buildSession(keys, 0), title, reopen, { unitKey: singleUk || filterUnit, unitKeyMap });
     };
+    const clrBtn = document.getElementById('fb-clr');
+    clrBtn.onclick = () => {
+      if (!clrBtn.dataset.armed) {
+        clrBtn.dataset.armed = '1';
+        clrBtn.textContent = '再点一次确认清空「' + scopeLabel + '」收藏（可在备份页撤销）';
+        return;
+      }
+      const n = clearFavScope(clearOpts, scopeLabel);
+      showToast('已清空「' + scopeLabel + '」收藏 ' + n + ' 条（可在「进度备份」撤销）', 3600);
+      if (singleUk && dayFilter && unitFavIds(singleUk).length) favBook({ unitKey: singleUk, day: 0, back: backFn });
+      else if (!singleUk && filterUnit && modeFavCount(mode)) favBook({ mode, back: backFn });
+      else backFn();
+    };
+    document.querySelectorAll('[data-ffday]').forEach((b) => (b.onclick = () => favBook({ unitKey: singleUk, day: +b.dataset.ffday, back: backFn })));
+    document.querySelectorAll('[data-ffu]').forEach((b) => (b.onclick = () => favBook({ mode, filterUnit: b.dataset.ffu, back: backFn })));
   }
 
   // ---------- 模拟考试 ----------
@@ -1135,7 +1668,7 @@
     const qs = examKeys(u, n, weak).map(makeQuestion).filter(Boolean);
     if (!qs.length) return false;
     clearExamTimer();
-    X = { k, weak, title: u.title + ' 模拟考' + (weak ? '（薄弱词）' : ''), qs, picks: qs.map(() => null), i: 0, start: Date.now() };
+    X = { k, unitKey: normUnitKey(k), weak, title: u.title + ' 模拟考' + (weak ? '（薄弱词）' : ''), qs, picks: qs.map(() => null), i: 0, start: Date.now() };
     examQ();
   }
   function examQ() {
@@ -1143,7 +1676,7 @@
     const q = X.qs[X.i], n = X.qs.length, done = X.picks.filter((p) => p !== null).length;
     let html = '<header class="bar-top"><button type="button" class="back" id="xquit">‹ 退出</button><h1>' + esc(X.title) + '</h1><span class="prog">' + done + '/' + n + '</span></header>';
     html += '<div class="bar thin"><i style="width:' + (done / n) * 100 + '%"></i></div>';
-    html += '<div class="q card"><div class="q-type"><span>第 ' + (X.i + 1) + ' / ' + n + ' 题 · ' + esc(TYPES[q.type].label) + '</span>' + star(q.it.id) + '</div><div class="q-prompt ' + (q.it.kind !== 'word' ? 'long' : '') + '">' + esc(q.prompt) +
+    html += '<div class="q card"><div class="q-type"><span>第 ' + (X.i + 1) + ' / ' + n + ' 题 · ' + esc(TYPES[q.type].label) + '</span>' + star(q.it.id, X.unitKey) + '</div><div class="q-prompt ' + (q.it.kind !== 'word' ? 'long' : '') + '">' + esc(q.prompt) +
       (q.promptEn && canSpeak ? ' <button type="button" class="say" aria-label="朗读" data-say="' + esc(q.it.en) + '">🔊</button>' : '') + '</div></div><div class="opts">';
     q.options.forEach((o, j) => { html += '<button type="button" class="opt ' + (q.it.kind !== 'word' ? 'long' : '') + (X.picks[X.i] === j ? ' sel' : '') + '" data-xopt="' + j + '"><span class="k">' + 'ABCD'[j] + '</span><span>' + esc(o) + '</span></button>'; });
     html += '</div><div class="xnav"><button type="button" class="btn" data-xgo="' + (X.i - 1) + '"' + (X.i ? '' : ' disabled') + '>上一题</button>' +
@@ -1190,7 +1723,13 @@
     x.qs.forEach((q, j) => {
       const p = x.picks[j]; const ok = p !== null && q.options[p] === q.answer;
       const s = Object.assign({ right: 0, wrong: 0, streak: 0 }, store.stats[q.key]);
-      if (ok) { right++; s.right++; s.streak++; } else { s.wrong++; s.streak = 0; wrong.push({ q, pick: p }); }
+      if (ok) {
+        right++; s.right++; s.streak++;
+        if (s.streak >= 2) clearMasteredFromWrong(q.key);
+      } else {
+        s.wrong++; s.streak = 0; wrong.push({ q, pick: p });
+        recordWrongInUnit(q.key, x.unitKey);
+      }
       s.t = Date.now(); store.stats[q.key] = s;
     });
     const rec = { k: x.k, weak: !!x.weak, title: x.title, t: Date.now(), n: x.qs.length, right, score: Math.round((right / x.qs.length) * 100), secs: Math.round((Date.now() - x.start) / 1000) };
@@ -1201,13 +1740,14 @@
     examResult(rec, wrong, prev);
   }
   function examResult(rec, wrong, prev) {
+    const uk = normUnitKey(rec.k);
     let html = '<header class="bar-top"><button type="button" class="back" data-unit="' + esc(rec.k) + '">‹ 返回</button><h1>考试成绩</h1></header>';
     html += '<div class="card score"><div class="big">' + rec.score + '<small>分</small></div><div class="sub">答对 ' + rec.right + ' / ' + rec.n + ' · 用时 ' + fmt(rec.secs * 1000) + '</div>' +
       (prev.n ? '<div class="sub">' + (rec.score > prev.best ? '新纪录！之前最高 ' + prev.best + ' 分' : '历史最高 ' + prev.best + ' 分') + '</div>' : '') + '</div>';
     if (wrong.length) {
-      html += '<button type="button" class="btn primary wide" id="redo">练习这 ' + wrong.length + ' 道错题</button><h2 class="phase">错题（' + wrong.length + '）· 已加入错题本</h2><div class="list">';
+      html += '<button type="button" class="btn primary wide" id="redo">练习这 ' + wrong.length + ' 道错题</button><h2 class="phase">错题（' + wrong.length + '）· 已加入本单元错题本</h2><div class="list">';
       wrong.forEach(({ q, pick: p }) => {
-        html += '<div class="row"><div class="row-head"><div class="row-en">' + esc(q.prompt) + '</div>' + star(q.it.id) + '</div>' +
+        html += '<div class="row"><div class="row-head"><div class="row-en">' + esc(q.prompt) + '</div>' + star(q.it.id, uk) + '</div>' +
           (q.it.qzh ? '<div class="row-zh">' + esc(q.it.qzh) + '</div>' : '') + '<div class="row-pick no">你的答案：' + (p === null ? '未作答' : esc(q.options[p])) + '</div><div class="row-pick ok">正确答案：' + esc(q.answer) + '</div>' +
           '<div class="row-meta">' + esc(TYPES[q.type].label) + ' · ' + esc(q.it.src) + '</div></div>';
       });
@@ -1216,28 +1756,30 @@
     html += '<button type="button" class="btn ghost wide" id="again">再考一次</button><button type="button" class="btn ghost wide" data-go="home">回到首页</button>';
     render(html, 'examResult');
     const r = document.getElementById('redo');
-    if (r) r.onclick = () => startQuiz(shuffle(wrong.map((w) => w.q.key)), '考试错题', () => openUnit(rec.k));
+    if (r) r.onclick = () => startQuiz(shuffle(wrong.map((w) => w.q.key)), '考试错题', () => openUnit(rec.k), { unitKey: uk });
     document.getElementById('again').onclick = () => startExam(rec.k, rec.n, rec.weak);
   }
-  function examLog() {
-    if (!store.exams.length) return home();
-    let html = '<header class="bar-top"><button type="button" class="back" data-go="home">‹ 返回</button><h1>考试记录</h1></header>';
-    const ks = [...new Set(store.exams.map((e) => e.k))].filter(unitOf).sort((a, b) => (typeof a === typeof b ? (typeof a === 'number' ? a - b : unitOf(b).id - unitOf(a).id) : typeof a === 'number' ? 1 : -1));
+  function examLog(mode) {
+    const m = mode === 'week' || mode === 'month' ? mode : (store.prefs.tab === 'week' ? 'week' : 'month');
+    const list = store.exams.filter((e) => (m === 'week' ? typeof e.k === 'string' : typeof e.k === 'number'));
+    if (!list.length) return home();
+    let html = '<header class="bar-top"><button type="button" class="back" data-go="home">‹ 返回</button><h1>' + (m === 'week' ? '周考记录' : '月考记录') + '</h1></header>';
+    const ks = [...new Set(list.map((e) => e.k))].filter(unitOf).sort((a, b) => (typeof a === 'number' ? a - b : unitOf(b).id - unitOf(a).id));
     const groups = [];
     ks.forEach((k) => {
       groups.push([k, 0]);
-      [...new Set(store.exams.filter((e) => e.k === k && e.day).map((e) => e.day))].sort((a, b) => a - b).forEach((d) => groups.push([k, d]));
+      [...new Set(list.filter((e) => e.k === k && e.day).map((e) => e.day))].sort((a, b) => a - b).forEach((d) => groups.push([k, d]));
     });
     html += '<h2 class="phase">各次考试</h2><div class="list">';
     groups.forEach(([k, d]) => {
-      const r = store.exams.filter((e) => e.k === k && (d ? e.day === d : !e.day)), last = r[r.length - 1];
+      const r = list.filter((e) => e.k === k && (d ? e.day === d : !e.day)), last = r[r.length - 1];
       if (!r.length) return;
       const name = unitOf(k).title + (d ? ' 第' + d + '天' : typeof k === 'number' ? '' : ' 模拟考试');
       html += '<button type="button" class="unit" data-unit="' + esc(k) + '"><div class="u-head"><span class="u-title">' + esc(name) + '</span><span class="rec-score">最高 ' + Math.max(...r.map((e) => e.score)) + ' 分</span></div>' +
         '<div class="u-desc">考了 ' + r.length + ' 次 · 最近一次 ' + last.score + ' 分（' + r.slice(-5).map((e) => e.score).join(' → ') + '）</div></button>';
     });
     html += '</div><h2 class="phase">全部记录</h2><div class="list">';
-    rev(store.exams).forEach((e) => {
+    rev(list).forEach((e) => {
       html += '<div class="row"><div class="u-head"><span class="u-title">' + esc(e.title) + '</span><span class="rec-score">' + e.score + ' 分</span></div><div class="row-meta">' + esc(day(e.t)) + ' · 答对 ' + e.right + ' / ' + e.n + ' · 用时 ' + fmt(e.secs * 1000) + '</div></div>';
     });
     render(html + '</div>', 'exams');
@@ -1245,9 +1787,20 @@
 
   // ---------- 答题 ----------
   let Q = null;
+  function quizUnitKeyFor(qKey) {
+    if (!Q) return primaryUnitOfItem(qKey.slice(6));
+    if (Q.unitKeyMap && Q.unitKeyMap[qKey]) return Q.unitKeyMap[qKey];
+    if (Q.unitKey) return Q.unitKey;
+    return primaryUnitOfItem(qKey.slice(6));
+  }
   function startQuiz(keys, title, back, opts) {
     opts = opts || {};
-    Q = { queue: keys.slice(), i: 0, total: keys.length, right: 0, wrongs: [], retried: new Set(), title, back, noRetry: !!opts.record, record: opts.record, start: Date.now() };
+    Q = {
+      queue: keys.slice(), i: 0, total: keys.length, right: 0, wrongs: [], retried: new Set(),
+      title, back, noRetry: !!opts.record, record: opts.record,
+      unitKey: normUnitKey(opts.unitKey), unitKeyMap: opts.unitKeyMap || null,
+      start: Date.now(),
+    };
     nextQ();
   }
   function nextQ() {
@@ -1255,10 +1808,11 @@
     if (Q.i >= Q.queue.length) return result();
     const q = makeQuestion(Q.queue[Q.i]); if (!q) { Q.i++; return nextQ(); }
     Q.cur = q;
+    const uk = quizUnitKeyFor(q.key);
     const done = Math.min(Q.i, Q.total);
     let html = '<header class="bar-top"><button type="button" class="back" id="quit">‹ 结束</button><h1>' + esc(Q.title) + '</h1><span class="prog">' + (Q.i + 1) + '/' + Q.queue.length + '</span></header>';
     html += '<div class="bar thin"><i style="width:' + (done / Q.queue.length) * 100 + '%"></i></div>';
-    html += '<div class="q card"><div class="q-type"><span>' + esc(TYPES[q.type].label) + '</span>' + star(q.it.id) + '</div><div class="q-prompt ' + (q.it.kind !== 'word' ? 'long' : '') + '">' + esc(q.prompt) +
+    html += '<div class="q card"><div class="q-type"><span>' + esc(TYPES[q.type].label) + '</span>' + star(q.it.id, uk) + '</div><div class="q-prompt ' + (q.it.kind !== 'word' ? 'long' : '') + '">' + esc(q.prompt) +
       (q.promptEn && canSpeak ? ' <button type="button" class="say" aria-label="朗读" data-say="' + esc(q.it.en) + '">🔊</button>' : '') + '</div></div><div class="opts">';
     q.options.forEach((o, i) => { html += '<button type="button" class="opt ' + (q.it.kind !== 'word' ? 'long' : '') + '" data-opt="' + i + '"><span class="k">' + 'ABCD'[i] + '</span><span class="opt-t"><span>' + esc(o) + '</span></span></button>'; });
     html += '</div><div id="fb"></div>';
@@ -1268,11 +1822,15 @@
   function answer(i) {
     if (!Q || !Q.cur) return;
     const q = Q.cur; if (q.answered) return; q.answered = true;
+    const uk = quizUnitKeyFor(q.key);
     const ok = q.options[i] === q.answer;
     const s = Object.assign({ right: 0, wrong: 0, streak: 0 }, store.stats[q.key]);
-    if (ok) { s.right++; s.streak++; Q.right++; }
-    else {
+    if (ok) {
+      s.right++; s.streak++; Q.right++;
+      if (s.streak >= 2) clearMasteredFromWrong(q.key);
+    } else {
       s.wrong++; s.streak = 0; Q.wrongs.push(q.key);
+      recordWrongInUnit(q.key, uk);
       if (!Q.noRetry && !Q.retried.has(q.key)) {
         Q.retried.add(q.key);
         const pos = Math.min(Q.queue.length, Q.i + 4 + Math.floor(Math.random() * 3));
@@ -1312,9 +1870,9 @@
     }
     html += '<button type="button" class="btn ghost wide" data-go="home">回到首页</button>';
     render(html, 'result');
-    const back = Q.back;
+    const back = Q.back, uk = Q.unitKey, ukm = Q.unitKeyMap;
     document.getElementById('bk').onclick = back;
-    const r = document.getElementById('redo'); if (r) r.onclick = () => startQuiz(shuffle(uniq), '错题重练', back);
+    const r = document.getElementById('redo'); if (r) r.onclick = () => startQuiz(shuffle(uniq), '错题重练', back, { unitKey: uk, unitKeyMap: ukm });
   }
 
   // ---------- 全局点击事件 ----------
@@ -1322,9 +1880,13 @@
     const t = e.target.closest('button'); if (!t) return;
     if (t.dataset.fav) {
       const id = t.dataset.fav;
-      if (store.fav[id]) delete store.fav[id]; else store.fav[id] = Date.now();
-      save();
-      document.querySelectorAll('.star').forEach((b) => { if (b.dataset.fav === id) b.textContent = store.fav[id] ? '★' : '☆'; });
+      const uk = normUnitKey(t.dataset.favUnit) || primaryUnitOfItem(id);
+      const on = toggleFavInUnit(id, uk);
+      document.querySelectorAll('.star').forEach((b) => {
+        if (b.dataset.fav === id && (normUnitKey(b.dataset.favUnit) || primaryUnitOfItem(id)) === uk) {
+          b.textContent = on ? '★' : '☆';
+        }
+      });
       return;
     }
     if (t.dataset.say) { e.stopPropagation(); return speak(t.dataset.say); }
@@ -1343,9 +1905,15 @@
     if (t.dataset.tab) { store.prefs.tab = t.dataset.tab; save(); return home(); }
     const go = t.dataset.go;
     if (go === 'home') home();
+    else if (go === 'wrong-month') wrongBook({ mode: 'month' });
+    else if (go === 'wrong-week') wrongBook({ mode: 'week' });
     else if (go === 'wrong') wrongBook();
     else if (go === 'mix') mixSheet();
+    else if (go === 'fav-month') favBook({ mode: 'month' });
+    else if (go === 'fav-week') favBook({ mode: 'week' });
     else if (go === 'fav') favBook();
+    else if (go === 'exams-month') examLog('month');
+    else if (go === 'exams-week') examLog('week');
     else if (go === 'exams') examLog();
     else if (go === 'backup') openBackupDialog();
     else if (go === 'install') openInstallDialog();
@@ -1353,6 +1921,7 @@
       if (t.dataset.armed) {
         saveSnapshot('清空做题记录前自动快照');
         store.stats = {};
+        store.unitWrong = {};
         save();
         showToast('已清空做题统计与错题（收藏/考试记录保留，可在「进度备份」撤销）', 4000);
         home();
